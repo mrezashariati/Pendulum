@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Generated training output
+videos/
+action_counts_heatmap.png
+
+# Local environment and OS files
+.env
+.env.*
+.DS_Store
