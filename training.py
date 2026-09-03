@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 from gymnasium.wrappers import RecordEpisodeStatistics, RecordVideo
 from torch.distributions.categorical import Categorical
+import tqdm
 
 from action_heatmap import save_action_heatmap
 
@@ -14,9 +15,11 @@ class Policy(nn.Module):
     def __init__(self, device):
         super().__init__()
         self.linear = nn.Sequential(
-            nn.Linear(4, 16),
-            nn.ReLU(),
-            nn.Linear(16, 2),
+            nn.Linear(4, 32),
+            nn.Tanh(),
+            nn.Linear(32, 32),
+            nn.Tanh(),
+            nn.Linear(32, 2),
         ).to(device=device)
 
     def forward(self, obs):
@@ -41,8 +44,8 @@ class Policy(nn.Module):
 
 
 def train(
-    epochs=10,
-    batch_size=256,
+    epochs,
+    batch_size,
     heatmap_path="action_counts_heatmap.png",
 ):
     env = gym.make("CartPole-v1", render_mode="rgb_array")
@@ -60,28 +63,37 @@ def train(
         else "mps" if torch.backends.mps.is_available() else "cpu"
     )
     print("device:", device)
+
     model = Policy(device=device)
-    optimizer = torch.optim.AdamW(params=model.parameters(), lr=3e-3)
+    model.train()
+
+    optimizer = torch.optim.AdamW(params=model.parameters(), lr=1e-2)
     action_counts = np.zeros((epochs, env.action_space.n), dtype=np.int64)
 
     try:
-        for batch in range(epochs):
+        # an epoch
+        for e in range(epochs):
             eps_rewards = torch.tensor([], dtype=torch.float, device=device)
             eps_action_log_probs = torch.tensor([], dtype=torch.float, device=device)
             eps_lengths = torch.tensor([], dtype=torch.int, device=device)
 
-            for _ in range(batch_size):
-                obs, _ = env.reset(seed=28, options={"low": -0.2, "high": 0.2})
+            # a batch
+            for _ in tqdm.trange(batch_size):
+                obs, _ = env.reset(options={"low": -0.2, "high": 0.2})
                 done = False
                 ep_reward = 0
                 ep_action_log_probs = torch.tensor([], dtype=torch.float, device=device)
+
+                # an episode
+                # TODO: this is CPU intensive I think.
+                # Can I gather episodes in parallel?
 
                 while not done:
                     obs_tensor = torch.tensor(obs, device=device)
                     action_logits = model(obs_tensor)
                     action_dist = Categorical(logits=action_logits)
                     action = action_dist.sample().item()
-                    action_counts[batch, action] += 1
+                    action_counts[e, action] += 1
                     action_log_prob = action_dist.log_prob(
                         torch.as_tensor(action, device=device)
                     )
