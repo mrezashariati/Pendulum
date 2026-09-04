@@ -14,6 +14,7 @@ env/
 # Generated training output
 videos/
 action_counts_heatmap.png
+checkpoints/
 
 # Local environment and OS files
 .env

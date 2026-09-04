@@ -1,11 +1,9 @@
 import numpy as np
 from scipy.stats import Normal
 import matplotlib.pyplot as plt
+import torch
 
-p = Normal()
-xs = np.linspace(-10, 10, 100)
-ys = p.logpdf(xs)
-# plt.plot(xs, ys)
-# ys = p.pdf(xs)
-plt.plot(xs, ys)
-plt.show()
+t = torch.empty(size=(8,))
+ones = torch.ones(size=(8,))
+print(ones)
+print(torch.cat([t, ones]))

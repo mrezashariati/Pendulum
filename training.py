@@ -8,8 +8,6 @@ from gymnasium.wrappers import RecordEpisodeStatistics, RecordVideo
 from torch.distributions.categorical import Categorical
 import tqdm
 
-from action_heatmap import save_action_heatmap
-
 
 class Policy(nn.Module):
     def __init__(self, device):
@@ -25,36 +23,27 @@ class Policy(nn.Module):
     def forward(self, obs):
         return self.linear(obs)
 
-    def reinforce_loss(
-        self, episodes_action_log_probs, episodes_rewards, episode_lengths
-    ) -> torch.Tensor:
-        consumed_index = 0
+    def reinforce_loss(self, buffer) -> torch.Tensor:
         loss = 0
-        for i in range(len(episode_lengths)):
-            episode_total_reward = episodes_rewards[i]
-            episode_length = episode_lengths[i].item()
-            loss += episode_total_reward * torch.sum(
-                episodes_action_log_probs[
-                    consumed_index : consumed_index + episode_length
-                ]
-            )
-            consumed_index += episode_length
+        for rewards, action_log_probs in buffer:
+            loss += torch.sum(rewards) * torch.sum(action_log_probs)
 
-        return -loss / len(episode_lengths)
+        return -loss / len(buffer)
 
 
 def train(
     epochs,
     batch_size,
-    heatmap_path="action_counts_heatmap.png",
+    model_path=None,
 ):
-    env = gym.make("CartPole-v1", render_mode="rgb_array")
-    env = RecordEpisodeStatistics(env)
-    env = RecordVideo(
-        env,
-        "./videos",
-        name_prefix=f"cartpole-{time.time()}",
-        episode_trigger=lambda i: i % batch_size == 0,
+
+    num_envs = 8
+    envs = gym.vector.SyncVectorEnv(
+        [
+            lambda: RecordEpisodeStatistics(gym.make("CartPole-v1"))
+            for _ in range(num_envs)
+        ],
+        autoreset_mode=gym.vector.AutoresetMode.NEXT_STEP,
     )
 
     device = (
@@ -65,80 +54,110 @@ def train(
     print("device:", device)
 
     model = Policy(device=device)
+    if model_path:
+        model.load_state_dict(torch.load(model_path, weights_only=True))
+        print("model loaded from checkpoint")
+
     model.train()
 
     optimizer = torch.optim.AdamW(params=model.parameters(), lr=1e-2)
-    action_counts = np.zeros((epochs, env.action_space.n), dtype=np.int64)
 
     try:
         # an epoch
         for e in range(epochs):
-            eps_rewards = torch.tensor([], dtype=torch.float, device=device)
-            eps_action_log_probs = torch.tensor([], dtype=torch.float, device=device)
-            eps_lengths = torch.tensor([], dtype=torch.int, device=device)
+            buffer = []
+            eps_rewards = [
+                torch.tensor([], dtype=torch.float32) for _ in range(num_envs)
+            ]
+            eps_action_log_probs = [
+                torch.tensor([], dtype=torch.float32) for _ in range(num_envs)
+            ]
 
+            episode_end = np.zeros(envs.num_envs, dtype=bool)
+            observations, _ = envs.reset()
             # a batch
-            for _ in tqdm.trange(batch_size):
-                obs, _ = env.reset(options={"low": -0.2, "high": 0.2})
-                done = False
-                ep_reward = 0
-                ep_action_log_probs = torch.tensor([], dtype=torch.float, device=device)
+            pbar = tqdm.tqdm(total=batch_size)
 
-                # an episode
-                # TODO: this is CPU intensive I think.
-                # Can I gather episodes in parallel?
+            while (
+                len(buffer) < batch_size
+            ):  # while the size of the buffer is less than what we need.
+                observations_tensor = torch.tensor(observations, device=device)
+                actions_logits = model(observations_tensor)
+                assert actions_logits.size(0) == num_envs
 
-                while not done:
-                    obs_tensor = torch.tensor(obs, device=device)
-                    action_logits = model(obs_tensor)
-                    action_dist = Categorical(logits=action_logits)
-                    action = action_dist.sample().item()
-                    action_counts[e, action] += 1
-                    action_log_prob = action_dist.log_prob(
-                        torch.as_tensor(action, device=device)
+                actions_dist = Categorical(logits=actions_logits)
+                actions = actions_dist.sample()
+                actions_log_prob = actions_dist.log_prob(torch.as_tensor(actions))
+
+                assert len(actions_log_prob) == len(actions)
+
+                new_observations, rewards, terminations, truncations, _ = envs.step(
+                    actions.cpu().numpy()
+                )
+                episode_end = np.logical_or(terminations, truncations)
+
+                observations = new_observations
+                # Store the data
+                for i in range(num_envs):
+                    eps_rewards[i] = torch.cat(
+                        (eps_rewards[i], torch.as_tensor(rewards[i]).unsqueeze(0))
                     )
 
-                    new_obs, reward, terminated, truncated, _ = env.step(action)
-                    ep_action_log_probs = torch.concatenate(
+                    eps_action_log_probs[i] = torch.cat(
                         (
-                            ep_action_log_probs,
-                            torch.as_tensor(action_log_prob).unsqueeze(0),
-                        ),
-                        dim=-1,
+                            eps_action_log_probs[i],
+                            torch.as_tensor(actions_log_prob[i]).unsqueeze(0),
+                        )
                     )
-                    ep_reward += reward
-                    done = terminated or truncated
-                    obs = new_obs
+                    # add to buffer if episode_end
+                    if episode_end[i]:
+                        buffer.append(
+                            (
+                                eps_rewards[i].to(device, dtype=torch.float32),
+                                eps_action_log_probs[i].to(device),
+                            )
+                        )
+                        pbar.update(1)
+                        # empty the storage for the next episode
+                        eps_rewards[i] = torch.tensor([], dtype=torch.float)
+                        eps_action_log_probs[i] = torch.tensor([], dtype=torch.float)
 
-                eps_action_log_probs = torch.concatenate(
-                    (eps_action_log_probs, ep_action_log_probs), dim=-1
-                )
-                eps_rewards = torch.concatenate(
-                    (
-                        eps_rewards,
-                        torch.tensor(ep_reward, device=device).unsqueeze(0),
-                    ),
-                    dim=-1,
-                )
-                eps_lengths = torch.concatenate(
-                    (
-                        eps_lengths,
-                        torch.tensor(
-                            ep_action_log_probs.size(-1),
-                            device=eps_lengths.device,
-                            dtype=eps_lengths.dtype,
-                        ).unsqueeze(0),
-                    )
-                )
-
-            print("Batch mean reward:", eps_rewards.mean().item())
-            loss = model.reinforce_loss(eps_action_log_probs, eps_rewards, eps_lengths)
+            pbar.close()
+            print(
+                "mean reward for this batch:",
+                np.mean([torch.sum(r).cpu() for r, _ in buffer]),
+            )
+            loss = model.reinforce_loss(buffer)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
+            torch.save(model.state_dict(), f"./checkpoints/{time.time()}.pt")
+            if e % 5 == 0:
+                eval(model, device)
+            print(f"epoch {e} done")
     finally:
-        env.close()
+        envs.close()
+    return
 
-    heatmap_path = save_action_heatmap(action_counts, heatmap_path)
-    print("Action heatmap:", heatmap_path)
-    return action_counts
+
+def eval(model, device, iterations=100):
+    env = RecordVideo(
+        gym.make("CartPole-v1", render_mode="rgb_array"),
+        video_folder="./videos",
+        episode_trigger=lambda i: i + 1 % 50 == 0,
+    )
+    rewards = []
+    for i in range(iterations):
+        obs, _ = env.reset()
+        done = False
+        reward = 0
+        while not done:
+            logits = model(torch.tensor(obs, device=device))
+            dist = Categorical(logits=logits)
+            action = dist.sample().to("cpu").numpy()
+            obs, r, terminated, truncated, info = env.step(action)
+            done = terminated or truncated
+            reward += r
+        rewards.append(reward)
+    env.close()
+    print(np.mean(rewards))
