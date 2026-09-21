@@ -15,6 +15,10 @@ env/
 videos/
 action_counts_heatmap.png
 checkpoints/
+runs/
+
+# Docs
+docs/
 
 # Local environment and OS files
 .env

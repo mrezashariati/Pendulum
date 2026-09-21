@@ -1,4 +1,6 @@
-from training import train, eval, Policy
+from training import train
+from config import CONFIG
+import json
 import torch
 
 if __name__ == "__main__":
@@ -8,7 +10,5 @@ if __name__ == "__main__":
         else "mps" if torch.backends.mps.is_available() else "cpu"
     )
     print("device:", device)
-    model_path = "./checkpoints/1788533559.3860638.pt"
-    model = Policy(device=device)
-    model.load_state_dict(torch.load(model_path, weights_only=True))
-    eval(model=model, device=device)
+    print("hyperparameters:", json.dumps(CONFIG, indent=2), flush=True)
+    train(device=device, **CONFIG)
