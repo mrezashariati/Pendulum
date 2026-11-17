@@ -13,8 +13,6 @@ from collections import defaultdict
 from operator import itemgetter
 
 # todo:
-# keep the size of the buffer fixed and sample from buffer.
-# Like, sample train for a couple of iterations, then generate trajectories again.
 
 
 class Reporter:
@@ -50,9 +48,8 @@ class ReplayBuffer:
         self.data = self.data[-self.max_size :]
 
     def sample(self, size):
-        l = len(self.data)
         indices = np.random.randint(low=0, high=len(self.data), size=size)
-        return itemgetter(*indices)(self.data)
+        return list(itemgetter(*indices)(self.data))
 
     def __len__(self):
         return len(self.data)
@@ -76,20 +73,27 @@ class Policy(nn.Module):
         # STD is fix
         return self.linear(obs)
 
-    def reinforce_loss(self, batch) -> torch.Tensor:
+    def reinforce_loss(self, policy, trajectories) -> torch.Tensor:
         # estimate Q value function with MC sampling
-        # the MC return estimation needs to be computed starting from each action.
-        # the weighting should be equal for each "step". Normalization shouldn't be on episodes, but steps.
 
-        loss = 0
-        batch_rewards = batch[0]
-        batch_aprobs = batch[1]
-        batch_size = len(batch_rewards)
-        for i in range(batch_size):
-            rewards, action_log_probs = batch_rewards[i], batch_aprobs[i][1]
-            loss += torch.sum(rewards) * torch.sum(action_log_probs)
+        loss = 0.0
+        steps = 0
+        for i in tqdm.trange(len(trajectories)):
+            rewards = trajectories[i][0]
+            states = trajectories[i][1]
+            actions = trajectories[i][2]
 
-        return -loss / len(batch)
+            for t in range(len(states)):
+                steps += 1
+
+                loc = policy(states[t])
+                action_distribution = Normal(loc=loc, scale=1)
+                action_log_prob = action_distribution.log_prob(actions[t])
+                sa_value_estimate = torch.sum(rewards[t:])
+
+                loss += sa_value_estimate * action_log_prob
+
+        return -loss / steps
 
     def AC_Q_loss(self):
         # estimate Q value function with another estimator, with TD target
@@ -140,13 +144,12 @@ def train(config):
 
         def env_maker():
             env = gym.make(env_id, render_mode="rgb_array")
-            env = ClipAction(env)
             env = RecordEpisodeStatistics(env)
             if capture_video:
                 env = RecordVideo(
                     env,
                     video_folder=video_folder,
-                    episode_trigger=lambda i: i % 200 == 0,
+                    episode_trigger=lambda i: i % 16 == 0,
                     name_prefix=f"{env_id}",
                 )
             return env
@@ -163,19 +166,20 @@ def train(config):
 
     action_space_dim = np.prod(envs.single_action_space.shape)
     state_space_dim = np.prod(envs.single_observation_space.shape)
-    model = Policy(
+
+    policy = Policy(
         state_dim=state_space_dim,
         action_dim=action_space_dim,
         device=config.device,
         hidden_dim=config.hidden_dim,
     )
     if config.model_path:
-        model.load_state_dict(torch.load(config.model_path, weights_only=True))
+        policy.load_state_dict(torch.load(config.model_path, weights_only=True))
         print("model loaded from checkpoint")
 
-    model.train()
+    policy.train()
 
-    optimizer = torch.optim.AdamW(params=model.parameters(), lr=config.learning_rate)
+    optimizer = torch.optim.AdamW(params=policy.parameters(), lr=config.learning_rate)
 
     replay_buffer = ReplayBuffer(
         max_size=10_000,
@@ -183,96 +187,130 @@ def train(config):
 
     try:
         # an iteration
-        for e in range(config.iterations):
-            print(f"Iteration {e+1}")
-            eps_rewards = [
-                torch.tensor([], dtype=torch.float32) for _ in range(config.num_envs)
-            ]
-            eps_action_log_probs = [
-                torch.tensor([], dtype=torch.float32) for _ in range(config.num_envs)
-            ]
+        for it in range(config.iterations):
+            print(f"Iteration {it+1}")
 
-            episode_end = np.zeros(envs.num_envs, dtype=bool)
-            observations, _ = envs.reset()
-            # a batch
-
-            print("Gathering experience...")
-            pbar = tqdm.tqdm(total=2 * config.batch_size)
-
-            temp_buffer = []
-            while (
-                len(temp_buffer) < config.batch_size * 2
-            ):  # while the size of the buffer is less than what we need.
-                observations_tensor = torch.tensor(observations, device=config.device)
-                out = model(observations_tensor)
-
-                # shape is (num_envs, 2)
-                loc = out[:, 0] + 1e-5
-
-                # reporter.update("loc", loc[0].item())
-                # reporter.update("scale", scale[0].item())
-
-                actions_dist = Normal(loc=loc, scale=1)
-                actions = actions_dist.sample()
-                actions_log_prob = actions_dist.log_prob(torch.as_tensor(actions))
-
-                assert len(actions_log_prob) == len(actions)
-
-                new_observations, rewards, terminations, truncations, _ = envs.step(
-                    actions.detach().cpu().numpy()
+            with torch.no_grad():
+                # experience gathering loop
+                temp_buffer = []
+                target_size = (
+                    int(config.fresh_data_ratio * config.batch_size)
+                    if it != 0
+                    else config.batch_size
                 )
-                episode_end = np.logical_or(terminations, truncations)
 
-                observations = new_observations
+                # init storages
+                trajectories_rewards = [
+                    torch.tensor([], dtype=torch.float32)
+                    for _ in range(config.num_envs)
+                ]
+                trajectories_states = [
+                    torch.tensor([], dtype=torch.float32)
+                    for _ in range(config.num_envs)
+                ]
+                trajectories_actions = [
+                    torch.tensor([], dtype=torch.float32)
+                    for _ in range(config.num_envs)
+                ]
 
-                # Store the data
-                for i in range(config.num_envs):
-                    eps_rewards[i] = torch.cat(
-                        (eps_rewards[i], torch.as_tensor(rewards[i]).unsqueeze(0))
+                trajectories_ends = np.zeros(envs.num_envs, dtype=bool)
+
+                # start the env
+                observations, _ = envs.reset()
+
+                pbar = tqdm.tqdm(
+                    total=target_size,
+                    desc="Generating experience",
+                    unit="episode",
+                )
+
+                while len(temp_buffer) < target_size:
+                    observations_tensor = torch.tensor(
+                        observations, device=config.device
+                    )
+                    loc = policy(observations_tensor)
+                    # fix scale for now, can be trained later
+                    actions = Normal(loc=loc, scale=1).sample()
+                    actions = actions.detach().cpu().numpy()
+                    actions = np.clip(
+                        actions,
+                        envs.single_action_space.low,
+                        envs.single_action_space.high,
                     )
 
-                    eps_action_log_probs[i] = torch.cat(
-                        (
-                            eps_action_log_probs[i],
-                            torch.as_tensor(actions_log_prob[i]).unsqueeze(0),
-                        )
+                    new_observations, rewards, terminations, truncations, _ = envs.step(
+                        actions
                     )
-                    # add to buffer if episode_end
-                    if episode_end[i]:
-                        temp_buffer.append(
+                    trajectories_ends = np.logical_or(terminations, truncations)
+
+                    # Data storage and buffer management
+                    for i in range(config.num_envs):
+                        trajectories_rewards[i] = torch.cat(
                             (
-                                eps_rewards[i][:200].to(
-                                    config.device, dtype=torch.float32
-                                ),
-                                eps_action_log_probs[i][:200].to(config.device),
+                                trajectories_rewards[i],
+                                torch.as_tensor(rewards[i]).unsqueeze(0),
                             )
                         )
-                        pbar.update(1)
-                        # empty the storage for the next episode
-                        eps_rewards[i] = torch.tensor([], dtype=torch.float)
-                        eps_action_log_probs[i] = torch.tensor([], dtype=torch.float)
+                        trajectories_actions[i] = torch.cat(
+                            (
+                                trajectories_actions[i],
+                                torch.as_tensor(actions[i]).unsqueeze(0),
+                            )
+                        )
 
-                        if len(temp_buffer) >= config.batch_size:
-                            break
+                        trajectories_states[i] = torch.cat(
+                            (
+                                trajectories_states[i],
+                                torch.as_tensor(observations[i]).unsqueeze(0),
+                            )
+                        )
+
+                        # add to buffer if episode_end
+                        if trajectories_ends[i]:
+
+                            temp_buffer.append(
+                                [
+                                    trajectories_rewards[i].to(
+                                        config.device, dtype=torch.float32
+                                    ),
+                                    trajectories_states[i].to(config.device),
+                                    trajectories_actions[i].to(config.device),
+                                ]
+                            )
+
+                            pbar.update(1)
+                            # empty the storage for the next episode
+                            trajectories_rewards[i] = torch.tensor(
+                                [], dtype=torch.float
+                            )
+                            trajectories_states[i] = torch.tensor([], dtype=torch.float)
+                            trajectories_actions[i] = torch.tensor(
+                                [], dtype=torch.float
+                            )
+
+                            if len(temp_buffer) >= target_size:
+                                break
+
+                    observations = new_observations
 
             pbar.close()
             replay_buffer.extend(temp_buffer)
-            print(
-                "mean reward for this batch:",
-                np.mean([torch.sum(r).cpu() for r, _ in temp_buffer]),
-            )
-            # reporter.report()
 
-            print("Updating Weights...")
-            for i in tqdm.trange(2):
-                batch = replay_buffer.sample()
-                loss = model.reinforce_loss(batch)
-                print("loss:", loss.item())
-                optimizer.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
-                optimizer.step()
-                # torch.save(model.state_dict(), f"./checkpoints/{env_id}_{time.time()}.pt")
+            print(
+                "mean reward for the new trajecotries:",
+                np.mean([torch.sum(r).cpu() for r, _, _ in temp_buffer]),
+            )
+
+            # optimization
+            print("Optimaizing Policy...")
+            trajectories = replay_buffer.sample(size=config.batch_size)
+            loss = policy.reinforce_loss(policy, trajectories)
+            print("loss:", loss.item())
+            optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(policy.parameters(), config.max_grad_norm)
+            optimizer.step()
+            # torch.save(model.state_dict(), f"./checkpoints/{env_id}_{time.time()}.pt")
 
     finally:
         envs.close()
