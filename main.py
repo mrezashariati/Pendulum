@@ -11,4 +11,4 @@ if __name__ == "__main__":
     )
     print("device:", device)
     print("hyperparameters:", json.dumps(CONFIG, indent=2), flush=True)
-    train(device=device, **CONFIG)
+    train({**CONFIG, "device": device})

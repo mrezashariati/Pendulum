@@ -11,6 +11,9 @@ __pycache__/
 venv/
 env/
 
+# Vscode
+.vscode/
+
 # Generated training output
 videos/
 action_counts_heatmap.png
