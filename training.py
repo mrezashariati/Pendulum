@@ -66,6 +66,7 @@ class Policy(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
             nn.Tanh(),
             nn.Linear(hidden_dim, action_dim),
+            nn.Tanh(),
         ).to(device=device)
 
     def forward(self, obs):
@@ -73,7 +74,7 @@ class Policy(nn.Module):
         # STD is fix
         return self.linear(obs)
 
-    def reinforce_loss(self, policy, trajectories) -> torch.Tensor:
+    def reinforce_loss(self, config, policy, trajectories) -> torch.Tensor:
         # estimate Q value function with MC sampling
 
         loss = 0.0
@@ -87,7 +88,7 @@ class Policy(nn.Module):
                 steps += 1
 
                 loc = policy(states[t])
-                action_distribution = Normal(loc=loc, scale=1)
+                action_distribution = Normal(loc=loc, scale=config.gaussian_dist_scale)
                 action_log_prob = action_distribution.log_prob(actions[t])
                 sa_value_estimate = torch.sum(rewards[t:])
 
@@ -149,7 +150,8 @@ def train(config):
                 env = RecordVideo(
                     env,
                     video_folder=video_folder,
-                    episode_trigger=lambda i: i % 16 == 0,
+                    episode_trigger=lambda i: i % (config.batch_size / config.num_envs)
+                    == 0,
                     name_prefix=f"{env_id}",
                 )
             return env
@@ -182,7 +184,7 @@ def train(config):
     optimizer = torch.optim.AdamW(params=policy.parameters(), lr=config.learning_rate)
 
     replay_buffer = ReplayBuffer(
-        max_size=10_000,
+        max_size=config.buffer_max_size,
     )
 
     try:
@@ -224,19 +226,29 @@ def train(config):
                     unit="episode",
                 )
 
+                action_clipping_count = 0
+                locs = []
+
                 while len(temp_buffer) < target_size:
                     observations_tensor = torch.tensor(
                         observations, device=config.device
                     )
                     loc = policy(observations_tensor)
+                    locs.append(loc.cpu())
                     # fix scale for now, can be trained later
-                    actions = Normal(loc=loc, scale=1).sample()
+                    actions = Normal(loc=loc, scale=config.gaussian_dist_scale).sample()
                     actions = actions.detach().cpu().numpy()
-                    actions = np.clip(
+                    actions_clipped = np.clip(
                         actions,
                         envs.single_action_space.low,
                         envs.single_action_space.high,
                     )
+                    # log
+                    action_clipping_count += np.sum(
+                        np.array(actions_clipped != actions)
+                    )
+
+                    actions = actions_clipped
 
                     new_observations, rewards, terminations, truncations, _ = envs.step(
                         actions
@@ -293,6 +305,8 @@ def train(config):
 
                     observations = new_observations
 
+            print("actions clipped count:", action_clipping_count)
+            print(np.histogram(locs, bins=np.arange(-2, 2.5, 0.5)))
             pbar.close()
             replay_buffer.extend(temp_buffer)
 
@@ -304,11 +318,11 @@ def train(config):
             # optimization
             print("Optimaizing Policy...")
             trajectories = replay_buffer.sample(size=config.batch_size)
-            loss = policy.reinforce_loss(policy, trajectories)
+            loss = policy.reinforce_loss(config, policy, trajectories)
             print("loss:", loss.item())
             optimizer.zero_grad()
             loss.backward()
-            nn.utils.clip_grad_norm_(policy.parameters(), config.max_grad_norm)
+            # nn.utils.clip_grad_norm_(policy.parameters(), config.max_grad_norm)
             optimizer.step()
             # torch.save(model.state_dict(), f"./checkpoints/{env_id}_{time.time()}.pt")
 
