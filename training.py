@@ -62,9 +62,7 @@ class Policy(nn.Module):
         # parametarized policy
         self.linear = nn.Sequential(
             nn.Linear(state_dim, hidden_dim),
-            nn.Tanh(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.Tanh(),
+            nn.ReLU(),
             nn.Linear(hidden_dim, action_dim),
             nn.Tanh(),
         ).to(device=device)
@@ -90,7 +88,11 @@ class Policy(nn.Module):
                 loc = policy(states[t])
                 action_distribution = Normal(loc=loc, scale=config.gaussian_dist_scale)
                 action_log_prob = action_distribution.log_prob(actions[t])
-                sa_value_estimate = torch.sum(rewards[t:])
+                rewards_after = rewards[t:]
+                rewards_after = rewards * torch.tensor(
+                    [config.discount_factor**n for n in range(1, len(rewards) + 1)]
+                ).to(config.device)
+                sa_value_estimate = torch.sum(rewards_after)
 
                 loss += sa_value_estimate * action_log_prob
 
@@ -227,26 +229,22 @@ def train(config):
                 )
 
                 action_clipping_count = 0
-                locs = []
 
                 while len(temp_buffer) < target_size:
                     observations_tensor = torch.tensor(
                         observations, device=config.device
                     )
                     loc = policy(observations_tensor)
-                    locs.append(loc.cpu())
                     # fix scale for now, can be trained later
                     actions = Normal(loc=loc, scale=config.gaussian_dist_scale).sample()
-                    actions = actions.detach().cpu().numpy()
+                    actions = actions.cpu().numpy()
                     actions_clipped = np.clip(
                         actions,
                         envs.single_action_space.low,
                         envs.single_action_space.high,
                     )
                     # log
-                    action_clipping_count += np.sum(
-                        np.array(actions_clipped != actions)
-                    )
+                    action_clipping_count += np.sum(actions_clipped != actions)
 
                     actions = actions_clipped
 
@@ -305,9 +303,18 @@ def train(config):
 
                     observations = new_observations
 
-            print("actions clipped count:", action_clipping_count)
-            print(np.histogram(locs, bins=np.arange(-2, 2.5, 0.5)))
-            pbar.close()
+                print("actions clipped count:", action_clipping_count)
+                pbar.close()
+                print(
+                    np.histogram(
+                        torch.concat([d for _, _, d in temp_buffer])
+                        .cpu()
+                        .numpy()
+                        .flatten(),
+                        bins=np.arange(-2.5, 3, 0.5),
+                    )
+                )
+
             replay_buffer.extend(temp_buffer)
 
             print(
