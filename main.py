@@ -1,5 +1,5 @@
-from training import train
-from config import CONFIG
+from value_function_approximation import train
+from vfa_config import CONFIG
 import json
 import torch
 

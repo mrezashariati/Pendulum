@@ -61,9 +61,13 @@ class Policy(nn.Module):
         super().__init__()
         # parametarized policy
         self.linear = nn.Sequential(
-            nn.Linear(state_dim, hidden_dim),
+            nn.Linear(state_dim, 32),
             nn.ReLU(),
-            nn.Linear(hidden_dim, action_dim),
+            nn.Linear(32, 16),
+            nn.ReLU(),
+            nn.Linear(16, 8),
+            nn.ReLU(),
+            nn.Linear(8, action_dim),
             nn.Tanh(),
         ).to(device=device)
 
@@ -93,48 +97,9 @@ class Policy(nn.Module):
                     [config.discount_factor**n for n in range(1, len(rewards) + 1)]
                 ).to(config.device)
                 sa_value_estimate = torch.sum(rewards_after)
-
                 loss += sa_value_estimate * action_log_prob
 
         return -loss / steps
-
-    def AC_Q_loss(self):
-        # estimate Q value function with another estimator, with TD target
-        pass
-
-    def AC_TD_loss(self):
-        # estimate advantage function with TD samples
-        pass
-
-
-# Policy Iteration with Value Approximation
-class ValueFunction(nn.Module):
-    # Value function approximation (+ epsilon-greedy policy)
-    pass
-
-
-class EpsilonGreedyPolicy:
-    def __init__(self, policy, epsilon, action_space) -> None:
-        self.policy = policy
-        self.action_space = action_space
-        assert epsilon <= 1
-        self.epsilon = epsilon
-
-    def step(self, obs):
-        rand = torch.rand(size=1)
-        if rand <= self.epsilon:
-            # random action
-            return self.action_space.sample()
-
-        # greedy action
-        return self.policy.step(obs)
-
-
-def exploration_temp_schedule(epoch, max_epoch, start=3, end=1, decay_fraction=0.5):
-    if epoch > max_epoch * decay_fraction:
-        return end
-
-    return start - (epoch / (max_epoch * decay_fraction)) * (start - end)
 
 
 def train(config):
@@ -222,12 +187,6 @@ def train(config):
                 # start the env
                 observations, _ = envs.reset()
 
-                pbar = tqdm.tqdm(
-                    total=target_size,
-                    desc="Generating experience",
-                    unit="episode",
-                )
-
                 action_clipping_count = 0
 
                 while len(temp_buffer) < target_size:
@@ -288,7 +247,6 @@ def train(config):
                                 ]
                             )
 
-                            pbar.update(1)
                             # empty the storage for the next episode
                             trajectories_rewards[i] = torch.tensor(
                                 [], dtype=torch.float
@@ -304,7 +262,6 @@ def train(config):
                     observations = new_observations
 
                 print("actions clipped count:", action_clipping_count)
-                pbar.close()
                 print(
                     np.histogram(
                         torch.concat([d for _, _, d in temp_buffer])
